@@ -2,12 +2,15 @@ import { defineConfig, loadEnv, type Plugin, type PreviewServer, type ViteDevSer
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { handleRecipesRequest, type AiConfig } from './server/openai.ts'
+import { handleAccountRequest } from './server/account.ts'
 
-/** Mounts POST /api/recipes on the dev and preview servers. The key stays server-side. */
+/** Mounts the API (recipes, auth, history) on the dev and preview servers. The key stays server-side. */
 function recipesApi(cfg: AiConfig): Plugin {
   const mount = (server: ViteDevServer | PreviewServer) => {
     server.middlewares.use((req, res, next) => {
-      handleRecipesRequest(req, res, cfg).then((handled) => !handled && next(), next)
+      handleRecipesRequest(req, res, cfg)
+        .then((handled) => handled || handleAccountRequest(req, res))
+        .then((handled) => !handled && next(), next)
     })
   }
   return { name: 'recipes-api', configureServer: mount, configurePreviewServer: mount }

@@ -1,11 +1,12 @@
 /**
- * Minimal production server: serves dist/ and POST /api/recipes.
+ * Minimal production server: serves dist/ and the API (/api/recipes, /api/auth/*, /api/history).
  * Run after `npm run build`:  npm start   (Node 22.18+ runs this .ts file directly)
  */
 import { createServer } from 'node:http'
 import { readFile, stat } from 'node:fs/promises'
 import { extname, join, normalize, resolve } from 'node:path'
 import { handleRecipesRequest } from './openai.ts'
+import { handleAccountRequest } from './account.ts'
 
 for (const file of ['.env', '.env.local']) {
   try {
@@ -29,6 +30,7 @@ const cfg = { apiKey: process.env.OPENAI_API_KEY, model: process.env.OPENAI_MODE
 
 createServer(async (req, res) => {
   if (await handleRecipesRequest(req, res, cfg)) return
+  if (await handleAccountRequest(req, res)) return
   const urlPath = decodeURIComponent((req.url ?? '/').split('?')[0])
   let file = normalize(join(DIST, urlPath))
   if (!file.startsWith(DIST)) {

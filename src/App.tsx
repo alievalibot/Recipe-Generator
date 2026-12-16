@@ -6,6 +6,8 @@ import { ResultsScreen } from './screens/ResultsScreen'
 import { ChangePicksScreen } from './screens/ChangePicksScreen'
 import { RecipeScreen } from './screens/RecipeScreen'
 import { CompletionScreen } from './screens/CompletionScreen'
+import { AuthScreen } from './screens/AuthScreen'
+import { HistoryScreen } from './screens/HistoryScreen'
 
 export function App() {
   const { state } = useStore()
@@ -24,5 +26,9 @@ export function App() {
       return <RecipeScreen />
     case 'done':
       return <CompletionScreen />
+    case 'auth':
+      return <AuthScreen />
+    case 'history':
+      return <HistoryScreen />
   }
 }

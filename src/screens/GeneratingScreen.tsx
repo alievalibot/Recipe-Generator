@@ -5,6 +5,8 @@ import { Button, Notice, cx } from '../components/ui'
 import { RECIPES } from '../data/recipes'
 import { detectConflicts } from '../lib/conflicts'
 import { getEngine } from '../lib/engine'
+import { saveHistory } from '../lib/account'
+import { useAuth } from '../state/auth'
 import type { GenerationResult } from '../lib/types'
 import { useStore } from '../state/store'
 
@@ -16,6 +18,7 @@ type StepState = 'pending' | 'active' | 'done' | 'flagged'
 
 export function GeneratingScreen() {
   const { state, dispatch } = useStore()
+  const auth = useAuth()
   const [step, setStep] = useState(0)
   const [flagged, setFlagged] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -57,7 +60,16 @@ export function GeneratingScreen() {
           setStep(STEPS.length)
           await wait(300)
         }
-        if (!cancelled) dispatch({ type: 'generationDone', result })
+        if (cancelled) return
+        dispatch({ type: 'generationDone', result })
+        // Signed-in users get every completed request saved to their history.
+        if (result.status === 'ok' && auth.status === 'signedIn') {
+          dispatch({ type: 'historySave', status: 'saving' })
+          saveHistory(result).then(
+            () => dispatch({ type: 'historySave', status: 'saved' }),
+            () => dispatch({ type: 'historySave', status: 'failed' }),
+          )
+        }
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : 'Unknown error')
       }

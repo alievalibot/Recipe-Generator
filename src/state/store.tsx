@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useReducer, type Dispatch, type ReactNode } from 'react'
 import type { CuisinePref, Diet, Difficulty, GenerationResult, Preferences } from '../lib/types'
 
-export type Screen = 'filters' | 'products' | 'generating' | 'results' | 'change' | 'recipe' | 'done'
+export type Screen = 'filters' | 'products' | 'generating' | 'results' | 'change' | 'recipe' | 'done' | 'auth' | 'history'
 
 export interface ResultFilters {
   sort: 'match' | 'time'
@@ -22,6 +22,10 @@ export interface AppState {
   query: string
   filters: ResultFilters
   completedRecipeId: string | null
+  /** Where to go after signing in or leaving the account screens. */
+  returnTo: Screen
+  /** Saving the latest result to the signed-in user's history. */
+  historySave: 'saving' | 'saved' | 'failed' | null
 }
 
 export const DEFAULT_PREFS: Preferences = { diet: 'all', allergens: [], cuisines: ['any'] }
@@ -44,6 +48,9 @@ type Action =
   | { type: 'newSession' }
   | { type: 'setQuery'; query: string }
   | { type: 'setFilters'; filters: ResultFilters }
+  | { type: 'openAccount'; screen: 'auth' | 'history' }
+  | { type: 'restoreFromHistory'; result: GenerationResult }
+  | { type: 'historySave'; status: AppState['historySave'] }
 
 const STORAGE_KEY = 'recipe-generator:v1'
 
@@ -80,6 +87,8 @@ function init(): AppState {
     query: '',
     filters: DEFAULT_RESULT_FILTERS,
     completedRecipeId: null,
+    returnTo: 'filters',
+    historySave: null,
   }
 }
 
@@ -119,7 +128,7 @@ function reducer(state: AppState, action: Action): AppState {
     case 'removeIngredients':
       return { ...state, ingredients: state.ingredients.filter((i) => !action.items.includes(i)) }
     case 'startGeneration':
-      return { ...state, screen: 'generating', query: '', filters: DEFAULT_RESULT_FILTERS }
+      return { ...state, screen: 'generating', query: '', filters: DEFAULT_RESULT_FILTERS, historySave: null }
     case 'generationDone':
       return action.result.status === 'conflict'
         ? { ...state, result: action.result, screen: 'change', changeReason: 'conflict' }
@@ -137,6 +146,27 @@ function reducer(state: AppState, action: Action): AppState {
       return { ...state, query: action.query }
     case 'setFilters':
       return { ...state, filters: action.filters }
+    case 'openAccount': {
+      // Remember the flow screen to return to (not another account screen).
+      const fromAccount = state.screen === 'auth' || state.screen === 'history'
+      return { ...state, screen: action.screen, returnTo: fromAccount ? state.returnTo : state.screen }
+    }
+    case 'restoreFromHistory': {
+      const { input } = action.result
+      return {
+        ...state,
+        screen: 'results',
+        result: action.result,
+        prefs: input.preferences,
+        ingredients: input.ingredients,
+        changeReason: null,
+        query: '',
+        filters: DEFAULT_RESULT_FILTERS,
+        historySave: null,
+      }
+    }
+    case 'historySave':
+      return { ...state, historySave: action.status }
   }
 }
 

@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState } from 'react'
 import { FilterSheet } from '../components/FilterSheet'
+import { AccountButton } from '../components/AccountButton'
 import { Icon } from '../components/Icon'
 import { RecipeCard, ingLabel, ingName } from '../components/RecipeCard'
 import { ScreenLayout } from '../components/ScreenLayout'
@@ -55,6 +56,7 @@ export function ResultsScreen() {
       title="Results"
       onBack={() => dispatch({ type: 'go', screen: 'products' })}
       backLabel="Back to your products"
+      right={<AccountButton />}
       wide
       footer={
         <Button full icon="refresh" onClick={openChange}>
@@ -68,6 +70,14 @@ export function ResultsScreen() {
             {total === 0 ? 'No matching recipes' : `${total} ${total === 1 ? 'recipe' : 'recipes'} found`}
           </p>
           <p className="text-[13px] text-muted">{prefsSummary(result.input.preferences)}</p>
+          {state.historySave === 'saved' && (
+            <p className="mt-1 flex items-center gap-1 text-[13px] font-medium text-sage-700">
+              <Icon name="check" size={14} strokeWidth={2.5} /> Saved to your history
+            </p>
+          )}
+          {state.historySave === 'failed' && (
+            <p className="mt-1 text-[13px] font-medium text-warn-700">Couldn't save this request to your history.</p>
+          )}
         </div>
 
         {total > 0 && (

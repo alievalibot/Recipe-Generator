@@ -1,5 +1,6 @@
 import { AllergenInput, CuisinePicker, DietPicker } from '../components/Preferences'
 import { ScreenLayout } from '../components/ScreenLayout'
+import { AccountButton } from '../components/AccountButton'
 import { Button } from '../components/ui'
 import { useStore } from '../state/store'
 
@@ -9,6 +10,7 @@ export function FiltersScreen() {
     <ScreenLayout
       eyebrow="Step 1 of 2"
       title="Filters"
+      right={<AccountButton />}
       footer={
         <Button full onClick={() => dispatch({ type: 'go', screen: 'products' })}>
           Next

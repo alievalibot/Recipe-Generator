@@ -3,9 +3,11 @@ import { RecipeImage } from '../components/RecipeImage'
 import { Button } from '../components/ui'
 import { RECIPE_BY_ID } from '../data/recipes'
 import { useStore } from '../state/store'
+import { useAuth } from '../state/auth'
 
 export function CompletionScreen() {
   const { state, dispatch } = useStore()
+  const auth = useAuth()
   const id = state.completedRecipeId
   const recipe = id ? (state.result?.recipes.find((r) => r.recipe.id === id)?.recipe ?? RECIPE_BY_ID.get(id)) : undefined
 
@@ -39,6 +41,11 @@ export function CompletionScreen() {
       <Button full className="mt-8" icon="refresh" onClick={() => dispatch({ type: 'newSession' })}>
         Generate another recipe
       </Button>
+      {auth.status === 'signedIn' && (
+        <Button full variant="secondary" className="mt-3" icon="history" onClick={() => dispatch({ type: 'openAccount', screen: 'history' })}>
+          View your history
+        </Button>
+      )}
     </main>
   )
 }
