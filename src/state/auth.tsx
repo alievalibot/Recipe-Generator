@@ -1,5 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
-import { ApiError, fetchMe, signIn as apiSignIn, signOut as apiSignOut, signUp as apiSignUp, type AccountUser } from '../lib/account'
+import {
+  ApiError,
+  fetchMe,
+  signIn as apiSignIn,
+  signOut as apiSignOut,
+  signUp as apiSignUp,
+  verifySecondFactor,
+  type AccountUser,
+} from '../lib/account'
 
 /**
  * loading: checking the session · signedOut / signedIn
@@ -10,7 +18,11 @@ export type AuthStatus = 'loading' | 'signedOut' | 'signedIn' | 'unavailable'
 interface AuthValue {
   status: AuthStatus
   user: AccountUser | null
-  signIn: (email: string, password: string) => Promise<void>
+  /** 'mfa' when the password was right and a 2FA code is needed (then call verifyCode). */
+  signIn: (email: string, password: string) => Promise<'done' | 'mfa'>
+  verifyCode: (code: string) => Promise<void>
+  /** Update the signed-in user after turning 2FA on or off. */
+  setTwoFactor: (on: boolean) => void
   signUp: (email: string, password: string) => Promise<void>
   signOut: () => Promise<void>
   /** Call when the server says the session is gone (401). */
@@ -33,8 +45,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
       .catch((e) => {
         if (cancelled) return
-        // No API on this host (404/405) -> hide accounts. Other errors: treat as signed out, sign-in can retry.
-        setStatus(e instanceof ApiError && (e.status === 404 || e.status === 405) ? 'unavailable' : 'signedOut')
+        // No API (404/405, static hosting) or no database configured (503) -> hide accounts.
+        // Other errors: treat as signed out; signing in can retry.
+        setStatus(e instanceof ApiError && [404, 405, 503].includes(e.status) ? 'unavailable' : 'signedOut')
       })
     return () => {
       cancelled = true
@@ -45,7 +58,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(u)
     setStatus('signedIn')
   }
-  const signIn = useCallback(async (email: string, password: string) => done(await apiSignIn(email, password)), [])
+  const signIn = useCallback(async (email: string, password: string) => {
+    const result = await apiSignIn(email, password)
+    if ('mfaRequired' in result) return 'mfa' as const
+    done(result.user)
+    return 'done' as const
+  }, [])
+  const verifyCode = useCallback(async (code: string) => done(await verifySecondFactor(code)), [])
+  const setTwoFactor = useCallback((on: boolean) => setUser((u) => (u ? { ...u, twoFactor: on } : u)), [])
   const signUp = useCallback(async (email: string, password: string) => done(await apiSignUp(email, password)), [])
   const expire = useCallback(() => {
     setUser(null)
@@ -59,7 +79,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [expire])
 
-  return <AuthContext.Provider value={{ status, user, signIn, signUp, signOut, expire }}>{children}</AuthContext.Provider>
+  return <AuthContext.Provider value={{ status, user, signIn, verifyCode, setTwoFactor, signUp, signOut, expire }}>{children}</AuthContext.Provider>
 }
 
 export function useAuth() {

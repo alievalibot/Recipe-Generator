@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Icon } from '../components/Icon'
 import { ScreenLayout } from '../components/ScreenLayout'
+import { TwoFactorCard } from '../components/TwoFactor'
 import { Button, MiniChip, Notice } from '../components/ui'
 import { ApiError, deleteHistory, errorMessage, getHistoryResult, listHistory, type HistoryItem } from '../lib/account'
 import { useAuth } from '../state/auth'
@@ -69,7 +70,7 @@ export function HistoryScreen() {
   }
 
   return (
-    <ScreenLayout title="Your history" onBack={back}>
+    <ScreenLayout title="Your account" onBack={back}>
       <div className="space-y-5">
         <div className="flex items-center gap-3 rounded-2xl border border-line bg-surface p-3">
           <span className="grid size-10 shrink-0 place-items-center rounded-full bg-sage-600 font-semibold uppercase text-white">
@@ -83,6 +84,10 @@ export function HistoryScreen() {
             Sign out
           </Button>
         </div>
+
+        <TwoFactorCard />
+
+        <h2 className="pt-1 text-[15px] font-semibold">Your requests</h2>
 
         {error && (
           <Notice tone="danger" title="Couldn't load your history">

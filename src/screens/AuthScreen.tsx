@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from 'react'
 import { Icon } from '../components/Icon'
 import { ScreenLayout } from '../components/ScreenLayout'
+import { CodeInput } from '../components/TwoFactor'
 import { Button, FieldError, Segmented } from '../components/ui'
-import { errorMessage } from '../lib/account'
+import { ApiError, errorMessage } from '../lib/account'
 import { useAuth } from '../state/auth'
 import { useStore } from '../state/store'
 
@@ -20,8 +21,21 @@ export function AuthScreen() {
   const [showPassword, setShowPassword] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  /** Second step: the password was right and the account has 2FA on. */
+  const [needsCode, setNeedsCode] = useState(false)
 
   const back = () => dispatch({ type: 'go', screen: state.returnTo })
+
+  if (needsCode) {
+    return (
+      <SecondStep
+        onBack={() => {
+          setNeedsCode(false)
+          setPassword('')
+        }}
+      />
+    )
+  }
 
   async function submit(e: FormEvent) {
     e.preventDefault()
@@ -32,7 +46,13 @@ export function AuthScreen() {
     setError(null)
     setBusy(true)
     try {
-      await (mode === 'signin' ? auth.signIn(cleanEmail, password) : auth.signUp(cleanEmail, password))
+      if (mode === 'signin') {
+        if ((await auth.signIn(cleanEmail, password)) === 'mfa') {
+          setBusy(false)
+          setNeedsCode(true)
+          return
+        }
+      } else await auth.signUp(cleanEmail, password)
       dispatch({ type: 'go', screen: 'history' })
     } catch (err) {
       setError(errorMessage(err))
@@ -124,6 +144,75 @@ export function AuthScreen() {
           </button>
         </p>
       </div>
+    </ScreenLayout>
+  )
+}
+
+/** Sign-in step 2: a code from the authenticator app, or a one-time recovery code. */
+function SecondStep({ onBack }: { onBack: () => void }) {
+  const { dispatch } = useStore()
+  const auth = useAuth()
+  const [useRecovery, setUseRecovery] = useState(false)
+  const [code, setCode] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  async function submit(e: FormEvent) {
+    e.preventDefault()
+    const value = code.trim()
+    if (useRecovery ? value.replace(/[^a-z0-9]/gi, '').length !== 8 : !/^\d{6}$/.test(value)) {
+      return setError(useRecovery ? 'Enter one of your 8-character recovery codes.' : 'Enter the 6-digit code from your authenticator app.')
+    }
+    setError(null)
+    setBusy(true)
+    try {
+      await auth.verifyCode(value)
+      dispatch({ type: 'go', screen: 'history' })
+    } catch (err) {
+      // Too many wrong codes or too slow: start again from the password.
+      if (err instanceof ApiError && err.code === 'mfa_expired') {
+        onBack()
+        return
+      }
+      setError(errorMessage(err))
+      setCode('')
+      setBusy(false)
+    }
+  }
+
+  return (
+    <ScreenLayout title="Two-step verification" onBack={onBack} backLabel="Back to sign in">
+      <form onSubmit={submit} noValidate className="space-y-5">
+        <div className="flex items-start gap-3">
+          <span className="grid size-11 shrink-0 place-items-center rounded-full bg-sage-50 text-sage-700">
+            <Icon name="shield" size={22} />
+          </span>
+          <p className="text-[15px] text-ink-soft">
+            {useRecovery
+              ? 'Enter one of the recovery codes you saved when you turned on two-factor authentication. Each code works once.'
+              : 'Open Google Authenticator (or the app you use) and enter the 6-digit code for Recipe Generator.'}
+          </p>
+        </div>
+
+        <CodeInput recovery={useRecovery} value={code} onChange={setCode} invalid={!!error} autoFocus />
+        {error && <FieldError>{error}</FieldError>}
+
+        <Button type="submit" full disabled={busy}>
+          {busy ? 'Checking…' : 'Verify'}
+        </Button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setUseRecovery((v) => !v)
+            setCode('')
+            setError(null)
+          }}
+          className="block w-full text-center text-sm font-semibold text-sage-700 underline-offset-2 hover:underline"
+        >
+          {useRecovery ? 'Use a code from the app instead' : 'Lost your phone? Use a recovery code'}
+        </button>
+      </form>
     </ScreenLayout>
   )
 }

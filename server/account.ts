@@ -1,36 +1,52 @@
 /**
- * Accounts and request history.
+ * Accounts, two-factor authentication and request history.
  *
- *   POST   /api/auth/signup    { email, password }  -> { user }
- *   POST   /api/auth/signin    { email, password }  -> { user }
+ *   POST   /api/auth/signup       { email, password }  -> { user }
+ *   POST   /api/auth/signin       { email, password }  -> { user } | { mfaRequired: true }
+ *   POST   /api/auth/2fa/verify   { code }             -> { user }   (second step of sign-in)
  *   POST   /api/auth/signout
- *   GET    /api/auth/me                             -> { user } (null when signed out)
- *   GET    /api/history                             -> { items: HistorySummary[] }
- *   POST   /api/history        { result }           -> { item }
- *   GET    /api/history/:id                         -> { item, result }
+ *   GET    /api/auth/me                                -> { user } (null when signed out)
+ *
+ *   POST   /api/auth/2fa/setup                         -> { secret, otpauthUri }
+ *   POST   /api/auth/2fa/enable   { code }             -> { recoveryCodes }
+ *   POST   /api/auth/2fa/disable  { code }
+ *
+ *   GET    /api/history                                -> { items: HistorySummary[] }
+ *   POST   /api/history           { result }           -> { item }
+ *   GET    /api/history/:id                            -> { item, result }
  *   DELETE /api/history/:id
  *
  * Sessions: a random token in an HttpOnly, SameSite=Lax cookie; only its SHA-256 is stored.
- * Passwords: scrypt with a per-user salt.
+ * Passwords: scrypt with a per-user salt. 2FA: TOTP (Google Authenticator) plus one-time recovery codes.
  */
-import { createHash, randomBytes, scrypt as scryptCb, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomInt, scrypt as scryptCb, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { promisify } from 'node:util'
-import { getDb } from './db.ts'
+import { DbNotConfigured, getDb } from './db.ts'
+import { generateSecret, otpauthUri, verifyTotp } from './totp.ts'
 
 const scrypt = promisify(scryptCb) as (password: string, salt: Buffer, keylen: number) => Promise<Buffer>
 
-const COOKIE = 'rg_session'
+const ISSUER = 'Recipe Generator'
+const SESSION_COOKIE = 'rg_session'
+const MFA_COOKIE = 'rg_mfa'
 const SESSION_DAYS = 30
+const MFA_TICKET_MINUTES = 5
+const MFA_TICKET_ATTEMPTS = 5
+const RECOVERY_CODE_COUNT = 8
 const HISTORY_LIMIT = 100
 const MAX_RESULT_BYTES = 600_000
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
+const RATE_WINDOW_MS = 15 * 60_000
+const MAX_SIGNIN_FAILURES = 10 // per IP
+const MAX_CODE_FAILURES = 10 // per user, across tickets
+
 class HttpError extends Error {
   status: number
   code: string
-  constructor(status: number, code: string, message?: string) {
-    super(message ?? code)
+  constructor(status: number, code: string) {
+    super(code)
     this.status = status
     this.code = code
   }
@@ -39,6 +55,16 @@ class HttpError extends Error {
 interface User {
   id: number
   email: string
+  twoFactor: boolean
+}
+
+interface UserRow {
+  id: number | string
+  email: string
+  password_hash: string
+  totp_secret: string | null
+  totp_pending: string | null
+  totp_last_step: number | string | null
 }
 
 // ---------- helpers ----------
@@ -62,7 +88,7 @@ async function readJson(req: IncomingMessage, limit: number): Promise<Record<str
     chunks.push(chunk as Buffer)
   }
   try {
-    const data = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    const data = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
     if (data && typeof data === 'object' && !Array.isArray(data)) return data
   } catch {
     // fall through
@@ -71,6 +97,7 @@ async function readJson(req: IncomingMessage, limit: number): Promise<Record<str
 }
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex')
+const now = () => Date.now()
 
 function readCookie(req: IncomingMessage, name: string): string | undefined {
   for (const part of String(req.headers.cookie ?? '').split(';')) {
@@ -83,10 +110,21 @@ function isHttps(req: IncomingMessage) {
   return (req.socket as { encrypted?: boolean }).encrypted === true || req.headers['x-forwarded-proto'] === 'https'
 }
 
-function setSessionCookie(req: IncomingMessage, res: ServerResponse, token: string, maxAge: number) {
-  const parts = [`${COOKIE}=${token}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAge}`]
+function setCookie(req: IncomingMessage, res: ServerResponse, name: string, value: string, maxAge: number) {
+  const parts = [`${name}=${value}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAge}`]
   if (isHttps(req)) parts.push('Secure')
-  res.setHeader('Set-Cookie', parts.join('; '))
+  const prev = res.getHeader('Set-Cookie')
+  const list = Array.isArray(prev) ? prev : prev ? [String(prev)] : []
+  res.setHeader('Set-Cookie', [...list, parts.join('; ')])
+}
+
+function clientIp(req: IncomingMessage) {
+  // On Vercel the platform sets x-forwarded-for; elsewhere it could be spoofed, so use the socket.
+  if (process.env.VERCEL) {
+    const fwd = String(req.headers['x-forwarded-for'] ?? '').split(',')[0].trim()
+    if (fwd) return fwd
+  }
+  return req.socket.remoteAddress ?? 'unknown'
 }
 
 // ---------- passwords ----------
@@ -108,53 +146,58 @@ async function verifyPassword(password: string, stored: string): Promise<boolean
 // A real hash to compare against when the email is unknown, so timing doesn't reveal which emails exist.
 let dummyHash: Promise<string> | null = null
 
-// ---------- sign-in rate limit (per IP, in memory) ----------
+// ---------- rate limiting (stored in the database, so it holds across serverless instances) ----------
 
-const attempts = new Map<string, { count: number; until: number }>()
-const WINDOW_MS = 15 * 60_000
-const MAX_ATTEMPTS = 10
-
-function clientIp(req: IncomingMessage) {
-  return req.socket.remoteAddress ?? 'unknown'
+async function checkRateLimit(key: string, max: number) {
+  const db = await getDb()
+  const [row] = await db.query<{ n: number | string }>('SELECT COUNT(*) AS n FROM auth_failures WHERE key = $1 AND at > $2', [key, now() - RATE_WINDOW_MS])
+  if (Number(row?.n ?? 0) >= max) throw new HttpError(429, 'too_many_attempts')
 }
 
-function checkRateLimit(req: IncomingMessage) {
-  const entry = attempts.get(clientIp(req))
-  if (entry && entry.until > Date.now() && entry.count >= MAX_ATTEMPTS) throw new HttpError(429, 'too_many_attempts')
+async function recordFailure(key: string) {
+  const db = await getDb()
+  await db.query('DELETE FROM auth_failures WHERE at < $1', [now() - RATE_WINDOW_MS])
+  await db.query('INSERT INTO auth_failures (key, at) VALUES ($1, $2)', [key, now()])
 }
 
-function recordFailure(req: IncomingMessage) {
-  const ip = clientIp(req)
-  const now = Date.now()
-  const entry = attempts.get(ip)
-  if (!entry || entry.until < now) attempts.set(ip, { count: 1, until: now + WINDOW_MS })
-  else entry.count++
+async function clearFailures(key: string) {
+  await (await getDb()).query('DELETE FROM auth_failures WHERE key = $1', [key])
 }
 
 // ---------- sessions ----------
 
-function createSession(req: IncomingMessage, res: ServerResponse, userId: number) {
+async function createSession(req: IncomingMessage, res: ServerResponse, userId: number) {
   const token = randomBytes(32).toString('base64url')
-  const expires = Date.now() + SESSION_DAYS * 86_400_000
-  const db = getDb()
-  db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now())
-  db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)').run(sha256(token), userId, expires)
-  setSessionCookie(req, res, token, SESSION_DAYS * 86_400)
+  const db = await getDb()
+  await db.query('DELETE FROM sessions WHERE expires_at < $1', [now()])
+  await db.query('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)', [sha256(token), userId, now() + SESSION_DAYS * 86_400_000])
+  setCookie(req, res, SESSION_COOKIE, token, SESSION_DAYS * 86_400)
 }
 
-function currentUser(req: IncomingMessage): User | null {
-  const token = readCookie(req, COOKIE)
+async function currentUser(req: IncomingMessage): Promise<User | null> {
+  const token = readCookie(req, SESSION_COOKIE)
   if (!token) return null
-  const row = getDb()
-    .prepare('SELECT u.id, u.email FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?')
-    .get(sha256(token), Date.now()) as { id: number; email: string } | undefined
-  return row ? { id: row.id, email: row.email } : null
+  const db = await getDb()
+  const [row] = await db.query<UserRow>(
+    'SELECT u.id, u.email, u.totp_secret FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1 AND s.expires_at > $2',
+    [sha256(token), now()],
+  )
+  return row ? toUser(row) : null
 }
 
-function requireUser(req: IncomingMessage): User {
-  const user = currentUser(req)
+async function requireUser(req: IncomingMessage): Promise<User> {
+  const user = await currentUser(req)
   if (!user) throw new HttpError(401, 'unauthorized')
   return user
+}
+
+const toUser = (row: Pick<UserRow, 'id' | 'email' | 'totp_secret'>): User => ({ id: Number(row.id), email: row.email, twoFactor: !!row.totp_secret })
+const publicUser = (u: User) => ({ email: u.email, twoFactor: u.twoFactor })
+
+async function loadUser(id: number): Promise<UserRow> {
+  const [row] = await (await getDb()).query<UserRow>('SELECT * FROM users WHERE id = $1', [id])
+  if (!row) throw new HttpError(401, 'unauthorized')
+  return row
 }
 
 function credentials(body: Record<string, unknown>) {
@@ -163,7 +206,41 @@ function credentials(body: Record<string, unknown>) {
   return { email, password }
 }
 
-const publicUser = (u: User) => ({ email: u.email })
+const codeFrom = (body: Record<string, unknown>) => (typeof body.code === 'string' ? body.code.trim().slice(0, 40) : '')
+
+// ---------- two-factor codes ----------
+
+/** "ABCD-EFGH" style, 40 bits of entropy each. Shown once; only hashes are stored. */
+function newRecoveryCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789' // no 0/O, 1/I
+  let s = ''
+  for (let i = 0; i < 8; i++) s += chars[randomInt(chars.length)]
+  return `${s.slice(0, 4)}-${s.slice(4)}`
+}
+
+const normalizeRecovery = (code: string) => code.toUpperCase().replace(/[^A-Z0-9]/g, '')
+
+/**
+ * Accepts a current authenticator code (not reused) or an unused recovery code.
+ * Marks whichever matched as used. Returns false for anything else.
+ */
+async function consumeSecondFactor(user: UserRow, code: string): Promise<boolean> {
+  const db = await getDb()
+  const digits = code.replace(/\s/g, '')
+  if (user.totp_secret && /^\d{6}$/.test(digits)) {
+    const step = verifyTotp(user.totp_secret, digits)
+    if (step === null || (user.totp_last_step !== null && step <= Number(user.totp_last_step))) return false
+    await db.query('UPDATE users SET totp_last_step = $1 WHERE id = $2', [step, user.id])
+    return true
+  }
+  const normalized = normalizeRecovery(code)
+  if (normalized.length !== 8) return false
+  const used = await db.query<{ id: number }>(
+    'UPDATE recovery_codes SET used_at = $1 WHERE user_id = $2 AND code_hash = $3 AND used_at IS NULL RETURNING id',
+    [now(), user.id, sha256(normalized)],
+  )
+  return used.length > 0
+}
 
 // ---------- auth routes ----------
 
@@ -171,58 +248,160 @@ async function signUp(req: IncomingMessage, res: ServerResponse) {
   const { email, password } = credentials(await readJson(req, 4_000))
   if (!EMAIL_RE.test(email) || email.length > 254) throw new HttpError(400, 'invalid_email')
   if (password.length < 8 || password.length > 128) throw new HttpError(400, 'weak_password')
-  const db = getDb()
-  if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) throw new HttpError(409, 'email_taken')
+  const db = await getDb()
+  if ((await db.query('SELECT 1 FROM users WHERE email = $1', [email])).length) throw new HttpError(409, 'email_taken')
   const hash = await hashPassword(password)
-  const { lastInsertRowid } = db.prepare('INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)').run(email, hash, Date.now())
-  const user = { id: Number(lastInsertRowid), email }
-  createSession(req, res, user.id)
+  const [row] = await db.query<{ id: number | string }>(
+    'INSERT INTO users (email, password_hash, created_at) VALUES ($1, $2, $3) ON CONFLICT (email) DO NOTHING RETURNING id',
+    [email, hash, now()],
+  )
+  if (!row) throw new HttpError(409, 'email_taken')
+  const user: User = { id: Number(row.id), email, twoFactor: false }
+  await createSession(req, res, user.id)
   send(res, 201, { user: publicUser(user) })
 }
 
 async function signIn(req: IncomingMessage, res: ServerResponse) {
-  checkRateLimit(req)
+  const ipKey = `signin:${clientIp(req)}`
+  await checkRateLimit(ipKey, MAX_SIGNIN_FAILURES)
   const { email, password } = credentials(await readJson(req, 4_000))
-  const row = getDb().prepare('SELECT id, email, password_hash FROM users WHERE email = ?').get(email) as
-    | { id: number; email: string; password_hash: string }
-    | undefined
+  const db = await getDb()
+  const [row] = await db.query<UserRow>('SELECT * FROM users WHERE email = $1', [email])
   dummyHash ??= hashPassword(randomBytes(16).toString('hex'))
   const ok = await verifyPassword(password, row ? row.password_hash : await dummyHash)
   if (!row || !ok) {
-    recordFailure(req)
+    await recordFailure(ipKey)
     throw new HttpError(401, 'invalid_credentials')
   }
-  attempts.delete(clientIp(req))
-  createSession(req, res, row.id)
-  send(res, 200, { user: publicUser(row) })
+  await clearFailures(ipKey)
+
+  if (row.totp_secret) {
+    // Password is right, but no session until the second factor is checked.
+    const ticket = randomBytes(32).toString('base64url')
+    await db.query('DELETE FROM mfa_tickets WHERE expires_at < $1 OR user_id = $2', [now(), row.id])
+    await db.query('INSERT INTO mfa_tickets (token_hash, user_id, expires_at) VALUES ($1, $2, $3)', [
+      sha256(ticket),
+      row.id,
+      now() + MFA_TICKET_MINUTES * 60_000,
+    ])
+    setCookie(req, res, MFA_COOKIE, ticket, MFA_TICKET_MINUTES * 60)
+    return send(res, 200, { mfaRequired: true })
+  }
+
+  await createSession(req, res, Number(row.id))
+  send(res, 200, { user: publicUser(toUser(row)) })
 }
 
-function signOut(req: IncomingMessage, res: ServerResponse) {
-  const token = readCookie(req, COOKIE)
-  if (token) getDb().prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(token))
-  setSessionCookie(req, res, '', 0)
+async function verifySecondStep(req: IncomingMessage, res: ServerResponse) {
+  const ticket = readCookie(req, MFA_COOKIE)
+  if (!ticket) throw new HttpError(401, 'mfa_expired')
+  const db = await getDb()
+  const [t] = await db.query<{ user_id: number | string; attempts: number }>(
+    'SELECT user_id, attempts FROM mfa_tickets WHERE token_hash = $1 AND expires_at > $2',
+    [sha256(ticket), now()],
+  )
+  if (!t) throw new HttpError(401, 'mfa_expired')
+  const userKey = `mfa:${t.user_id}`
+  await checkRateLimit(userKey, MAX_CODE_FAILURES)
+
+  const user = await loadUser(Number(t.user_id))
+  const code = codeFrom(await readJson(req, 1_000))
+  if (!(await consumeSecondFactor(user, code))) {
+    await recordFailure(userKey)
+    const [updated] = await db.query<{ attempts: number }>('UPDATE mfa_tickets SET attempts = attempts + 1 WHERE token_hash = $1 RETURNING attempts', [
+      sha256(ticket),
+    ])
+    if (!updated || updated.attempts >= MFA_TICKET_ATTEMPTS) {
+      await db.query('DELETE FROM mfa_tickets WHERE token_hash = $1', [sha256(ticket)])
+      setCookie(req, res, MFA_COOKIE, '', 0)
+      throw new HttpError(401, 'mfa_expired')
+    }
+    throw new HttpError(401, 'invalid_code')
+  }
+
+  await db.query('DELETE FROM mfa_tickets WHERE token_hash = $1', [sha256(ticket)])
+  await clearFailures(userKey)
+  setCookie(req, res, MFA_COOKIE, '', 0)
+  await createSession(req, res, Number(user.id))
+  send(res, 200, { user: publicUser(toUser(user)) })
+}
+
+async function signOut(req: IncomingMessage, res: ServerResponse) {
+  const token = readCookie(req, SESSION_COOKIE)
+  if (token) await (await getDb()).query('DELETE FROM sessions WHERE token_hash = $1', [sha256(token)])
+  setCookie(req, res, SESSION_COOKIE, '', 0)
+  send(res, 204)
+}
+
+// ---------- 2FA management (signed in) ----------
+
+async function setupTwoFactor(res: ServerResponse, user: User) {
+  if (user.twoFactor) throw new HttpError(409, 'already_enabled')
+  const secret = generateSecret()
+  await (await getDb()).query('UPDATE users SET totp_pending = $1 WHERE id = $2', [secret, user.id])
+  send(res, 200, { secret, otpauthUri: otpauthUri(secret, user.email, ISSUER) })
+}
+
+async function enableTwoFactor(req: IncomingMessage, res: ServerResponse, user: User) {
+  const key = `mfa:${user.id}`
+  await checkRateLimit(key, MAX_CODE_FAILURES)
+  const code = codeFrom(await readJson(req, 1_000)).replace(/\s/g, '')
+  const row = await loadUser(user.id)
+  if (row.totp_secret) throw new HttpError(409, 'already_enabled')
+  if (!row.totp_pending) throw new HttpError(400, 'setup_required')
+  const step = verifyTotp(row.totp_pending, code)
+  if (step === null) {
+    await recordFailure(key)
+    throw new HttpError(400, 'invalid_code')
+  }
+  await clearFailures(key)
+
+  const codes = Array.from({ length: RECOVERY_CODE_COUNT }, newRecoveryCode)
+  const db = await getDb()
+  await db.query('UPDATE users SET totp_secret = totp_pending, totp_pending = NULL, totp_last_step = $1 WHERE id = $2', [step, user.id])
+  await db.query('DELETE FROM recovery_codes WHERE user_id = $1', [user.id])
+  for (const c of codes) await db.query('INSERT INTO recovery_codes (user_id, code_hash) VALUES ($1, $2)', [user.id, sha256(normalizeRecovery(c))])
+  // Sign out other devices: from now on they need the second factor too.
+  await db.query('DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2', [user.id, sha256(readCookie(req, SESSION_COOKIE) ?? '')])
+  send(res, 200, { recoveryCodes: codes })
+}
+
+async function disableTwoFactor(req: IncomingMessage, res: ServerResponse, user: User) {
+  const key = `mfa:${user.id}`
+  await checkRateLimit(key, MAX_CODE_FAILURES)
+  const code = codeFrom(await readJson(req, 1_000))
+  const row = await loadUser(user.id)
+  if (!row.totp_secret) throw new HttpError(409, 'not_enabled')
+  if (!(await consumeSecondFactor(row, code))) {
+    await recordFailure(key)
+    throw new HttpError(400, 'invalid_code')
+  }
+  await clearFailures(key)
+  const db = await getDb()
+  await db.query('UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_last_step = NULL WHERE id = $1', [user.id])
+  await db.query('DELETE FROM recovery_codes WHERE user_id = $1', [user.id])
   send(res, 204)
 }
 
 // ---------- history routes ----------
 
 interface HistoryRow {
-  id: number
-  created_at: number
+  id: number | string
+  created_at: number | string
   input_json: string
-  recipe_count: number
+  recipe_count: number | string
   top_recipes: string
-  ai_count: number
+  ai_count: number | string
 }
 
 function summary(row: HistoryRow) {
   return {
-    id: row.id,
-    createdAt: row.created_at,
+    id: Number(row.id),
+    createdAt: Number(row.created_at),
     input: JSON.parse(row.input_json),
-    recipeCount: row.recipe_count,
+    recipeCount: Number(row.recipe_count),
     topRecipes: JSON.parse(row.top_recipes) as string[],
-    aiCount: row.ai_count,
+    aiCount: Number(row.ai_count),
   }
 }
 
@@ -246,69 +425,85 @@ async function saveHistory(req: IncomingMessage, res: ServerResponse, user: User
   const recipes = result.recipes as { recipe?: { name?: unknown; source?: unknown } }[]
   const top = recipes.slice(0, 3).map((r) => String(r?.recipe?.name ?? '').slice(0, 80))
   const aiCount = recipes.filter((r) => r?.recipe?.source === 'ai').length
-  const now = Date.now()
+  const createdAt = now()
 
-  const db = getDb()
-  const { lastInsertRowid } = db
-    .prepare('INSERT INTO requests (user_id, created_at, input_json, recipe_count, top_recipes, ai_count, result_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .run(user.id, now, JSON.stringify(cleanInput), recipes.length, JSON.stringify(top), aiCount, JSON.stringify({ ...result, input: cleanInput }))
+  const db = await getDb()
+  const [row] = await db.query<{ id: number | string }>(
+    'INSERT INTO requests (user_id, created_at, input_json, recipe_count, top_recipes, ai_count, result_json) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id',
+    [user.id, createdAt, JSON.stringify(cleanInput), recipes.length, JSON.stringify(top), aiCount, JSON.stringify({ ...result, input: cleanInput })],
+  )
   // Keep the newest HISTORY_LIMIT entries per user.
-  db.prepare('DELETE FROM requests WHERE user_id = ? AND id NOT IN (SELECT id FROM requests WHERE user_id = ? ORDER BY created_at DESC LIMIT ?)').run(
-    user.id,
+  await db.query('DELETE FROM requests WHERE user_id = $1 AND id NOT IN (SELECT id FROM requests WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2)', [
     user.id,
     HISTORY_LIMIT,
-  )
+  ])
   send(res, 201, {
-    item: summary({ id: Number(lastInsertRowid), created_at: now, input_json: JSON.stringify(cleanInput), recipe_count: recipes.length, top_recipes: JSON.stringify(top), ai_count: aiCount }),
+    item: summary({ id: row.id, created_at: createdAt, input_json: JSON.stringify(cleanInput), recipe_count: recipes.length, top_recipes: JSON.stringify(top), ai_count: aiCount }),
   })
 }
 
-function listHistory(res: ServerResponse, user: User) {
-  const rows = getDb()
-    .prepare('SELECT id, created_at, input_json, recipe_count, top_recipes, ai_count FROM requests WHERE user_id = ? ORDER BY created_at DESC LIMIT ?')
-    .all(user.id, HISTORY_LIMIT) as unknown as HistoryRow[]
+async function listHistory(res: ServerResponse, user: User) {
+  const rows = await (await getDb()).query<HistoryRow>(
+    'SELECT id, created_at, input_json, recipe_count, top_recipes, ai_count FROM requests WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2',
+    [user.id, HISTORY_LIMIT],
+  )
   send(res, 200, { items: rows.map(summary) })
 }
 
-function getHistory(res: ServerResponse, user: User, id: number) {
-  const row = getDb()
-    .prepare('SELECT id, created_at, input_json, recipe_count, top_recipes, ai_count, result_json FROM requests WHERE id = ? AND user_id = ?')
-    .get(id, user.id) as (HistoryRow & { result_json: string }) | undefined
+async function getHistory(res: ServerResponse, user: User, id: number) {
+  const [row] = await (await getDb()).query<HistoryRow & { result_json: string }>(
+    'SELECT id, created_at, input_json, recipe_count, top_recipes, ai_count, result_json FROM requests WHERE id = $1 AND user_id = $2',
+    [id, user.id],
+  )
   if (!row) throw new HttpError(404, 'not_found')
   send(res, 200, { item: summary(row), result: JSON.parse(row.result_json) })
 }
 
-function deleteHistory(res: ServerResponse, user: User, id: number) {
-  const { changes } = getDb().prepare('DELETE FROM requests WHERE id = ? AND user_id = ?').run(id, user.id)
-  if (!changes) throw new HttpError(404, 'not_found')
+async function deleteHistory(res: ServerResponse, user: User, id: number) {
+  const deleted = await (await getDb()).query('DELETE FROM requests WHERE id = $1 AND user_id = $2 RETURNING id', [id, user.id])
+  if (!deleted.length) throw new HttpError(404, 'not_found')
   send(res, 204)
 }
 
 // ---------- router ----------
 
+const ROUTE_RE = /\/api\/(auth\/(?:signup|signin|signout|me|2fa\/(?:verify|setup|enable|disable))|history)(?:\/(\d{1,15}))?$/
+
 /** Node-style handler for /api/auth/* and /api/history*. Returns true if it handled the request. */
 export async function handleAccountRequest(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   const path = (req.url ?? '').split('?')[0].replace(/\/+$/, '')
-  const m = path.match(/\/api\/(auth\/(?:signup|signin|signout|me)|history)(?:\/(\d+))?$/)
+  const m = path.match(ROUTE_RE)
   if (!m) return false
   const [, route, idStr] = m
+  const id = idStr ? Number(idStr) : null
   const method = req.method ?? 'GET'
+  const is = (r: string, verb: string) => route === r && method === verb
   try {
-    if (route === 'auth/signup' && method === 'POST') await signUp(req, res)
-    else if (route === 'auth/signin' && method === 'POST') await signIn(req, res)
-    else if (route === 'auth/signout' && method === 'POST') signOut(req, res)
-    else if (route === 'auth/me' && method === 'GET') {
-      const user = currentUser(req)
+    if (is('auth/me', 'GET')) {
+      await getDb() // no database configured -> 503, so the app hides accounts
+      const user = await currentUser(req)
       send(res, 200, { user: user ? publicUser(user) : null })
-    } else if (route === 'history' && !idStr && method === 'GET') listHistory(res, requireUser(req))
-    else if (route === 'history' && !idStr && method === 'POST') await saveHistory(req, res, requireUser(req))
-    else if (route === 'history' && idStr && method === 'GET') getHistory(res, requireUser(req), Number(idStr))
-    else if (route === 'history' && idStr && method === 'DELETE') deleteHistory(res, requireUser(req), Number(idStr))
+    } else if (is('auth/signup', 'POST')) await signUp(req, res)
+    else if (is('auth/signin', 'POST')) await signIn(req, res)
+    else if (is('auth/2fa/verify', 'POST')) await verifySecondStep(req, res)
+    else if (is('auth/signout', 'POST')) await signOut(req, res)
+    else if (is('auth/2fa/setup', 'POST')) await setupTwoFactor(res, await requireUser(req))
+    else if (is('auth/2fa/enable', 'POST')) await enableTwoFactor(req, res, await requireUser(req))
+    else if (is('auth/2fa/disable', 'POST')) await disableTwoFactor(req, res, await requireUser(req))
+    else if (route === 'history' && id === null && method === 'GET') await listHistory(res, await requireUser(req))
+    else if (route === 'history' && id === null && method === 'POST') await saveHistory(req, res, await requireUser(req))
+    else if (route === 'history' && id !== null && method === 'GET') await getHistory(res, await requireUser(req), id)
+    else if (route === 'history' && id !== null && method === 'DELETE') await deleteHistory(res, await requireUser(req), id)
     else throw new HttpError(405, 'method_not_allowed')
   } catch (e) {
-    const err = e instanceof HttpError ? e : new HttpError(500, 'server_error')
-    if (err.status >= 500) console.error('[api/account]', e)
-    send(res, err.status, { error: err.code })
+    let err: HttpError
+    if (e instanceof HttpError) err = e
+    else if (e instanceof DbNotConfigured) err = new HttpError(503, 'not_configured')
+    else {
+      console.error('[api/account]', e)
+      err = new HttpError(500, 'server_error')
+    }
+    if (!res.headersSent) send(res, err.status, { error: err.code })
   }
   return true
 }

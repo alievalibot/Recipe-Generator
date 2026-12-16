@@ -19,6 +19,10 @@ function recipesApi(cfg: AiConfig): Plugin {
 export default defineConfig(({ mode }) => {
   // Load all vars (not only VITE_*) for the server side; they are not exposed to the client.
   const env = loadEnv(mode, process.cwd(), '')
+  // server/db.ts reads these from process.env (as it does on Vercel and in `npm start`).
+  for (const key of ['DATABASE_URL', 'POSTGRES_URL', 'DATABASE_PATH']) {
+    if (env[key] && !process.env[key]) process.env[key] = env[key]
+  }
   return {
     // './' so the build also works when hosted from a sub-path or as static files.
     base: './',

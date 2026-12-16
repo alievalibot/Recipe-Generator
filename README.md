@@ -1,13 +1,13 @@
 # Recipe Generator — demo
 
-Mobile-first demo (designed at 393 × 852, responsive to desktop) that finds recipes from the ingredients you have, your diet, allergies and preferred cuisine. Works without an account; signing in saves every request to your history (SQLite on the server).
+Mobile-first demo (designed at 393 × 852, responsive to desktop) that finds recipes from the ingredients you have, your diet, allergies and preferred cuisine. Works without an account; signing in (with optional Google Authenticator 2FA) saves every request to your history in a database (Postgres on Vercel, SQLite locally).
 
 Requires Node.js 22.18 or newer (`node -v`).
 
 ```bash
 npm install
 npm run dev      # http://localhost:5173
-npm run build    # type-check + production build to dist/
+npm run build    # type-check + production build to dist/ (+ .vercel/output on Vercel)
 ```
 
 ## Flow
@@ -27,9 +27,11 @@ src/
   lib/         ingredients.ts (parsing, normalising, validation), conflicts.ts (diet + allergen checks)
   lib/engine/  index.ts (RecipeEngine interface), local.ts (rule-based generator), openai.ts (AI engine + validation)
   state/       store.tsx (single reducer + context, localStorage persistence), auth.tsx (session state)
-  components/  shared UI (tags, segmented control, ingredient editor, recipe card, filter sheet)
+  components/  shared UI (tags, segmented control, ingredient editor, recipe card, filter sheet, 2FA setup)
   screens/     one file per screen
-server/        openai.ts (AI handler, holds the key), account.ts (sign-in + history API), db.ts (SQLite), serve.ts (production server)
+server/        openai.ts (AI handler, holds the key), account.ts (sign-in, 2FA, history API), totp.ts (authenticator codes),
+               db.ts (Postgres or SQLite), serve.ts (Node server for npm start), vercel.ts (Vercel function)
+scripts/       vercel-build.ts (writes .vercel/output)
 ```
 
 ## Generation logic (`lib/engine/local.ts`)
@@ -63,17 +65,44 @@ npm run build && npm start   # production: serves dist/ + /api/recipes on PORT (
 - No key, no server (e.g. static hosting) or an API error → the app falls back to the library. Errors show a short notice; a missing key is silent.
 - `VITE_RECIPE_ENGINE=local` turns AI off entirely.
 
-## Accounts and history
+## Accounts, 2FA and history
 
 Optional sign-in with email and password. Signed-in users get every completed generation saved and can reopen it later from **History** (header button), including the AI recipes it returned.
 
-- Database: SQLite via Node's built-in `node:sqlite` (no extra dependency). File `data/recipe-generator.db`, created on the first API call; set `DATABASE_PATH` to move it. `data/` is git-ignored.
-- Tables: `users` (email, scrypt password hash), `sessions` (SHA-256 of the session token, 30-day expiry), `requests` (input, summary, full result JSON; newest 100 per user).
-- Session: random token in an `HttpOnly`, `SameSite=Lax` cookie (`Secure` behind HTTPS). API writes accept JSON only, which blocks cross-site form posts.
-- Sign-in is rate-limited to 10 failed attempts per IP per 15 minutes.
-- API: `POST /api/auth/signup | signin | signout`, `GET /api/auth/me`, `GET|POST /api/history`, `GET|DELETE /api/history/:id`. Users can only read and delete their own entries.
-- Hosting without the Node server (static files only) hides the account button; the rest of the app works as before.
-- For a multi-instance deployment, swap `server/db.ts` for a hosted database (e.g. Postgres); the handlers in `server/account.ts` are the only place that queries it.
+**Two-factor authentication (optional, per user).** On the account screen, **Turn on** shows a QR code for Google Authenticator (or 1Password, Authy, Microsoft Authenticator…). After entering a code from the app, the user gets 8 one-time recovery codes. From then on, sign-in asks for the 6-digit code (or a recovery code) after the password. Turning 2FA off needs a code too.
+
+- Codes: TOTP per RFC 6238 (`server/totp.ts`, HMAC-SHA1, 30 s, 6 digits, ±1 step for clock drift). A code can't be reused; recovery codes are stored hashed and work once.
+- The password step issues a 5-minute ticket (HttpOnly cookie), not a session. 5 wrong codes end the ticket; 10 wrong codes per account in 15 minutes lock code entry.
+- Turning 2FA on signs out the account's other devices.
+- Sessions: random token in an `HttpOnly`, `SameSite=Lax` cookie (`Secure` behind HTTPS), only its SHA-256 stored; 30 days. Passwords: scrypt. API writes accept JSON only, which blocks cross-site form posts.
+- Sign-in is rate-limited to 10 failed attempts per IP per 15 minutes (stored in the database, so it holds across serverless instances).
+- Users can only read and delete their own history entries.
+
+### Database
+
+`server/db.ts` picks the database from the environment; the SQL is the same for both.
+
+| Setting | Database | Use |
+| --- | --- | --- |
+| `DATABASE_URL` (or `POSTGRES_URL`) set | Postgres | Vercel / production (e.g. Neon) |
+| not set | SQLite file `data/recipe-generator.db` (`DATABASE_PATH` to move it) | local `npm run dev` / `npm start`, zero setup |
+
+Tables are created on the first request: `users`, `sessions`, `mfa_tickets`, `recovery_codes`, `auth_failures`, `requests`.
+
+### API
+
+`POST /api/auth/signup | signin | signout`, `POST /api/auth/2fa/verify | setup | enable | disable`, `GET /api/auth/me`, `GET|POST /api/history`, `GET|DELETE /api/history/:id`.
+
+## Deploy to Vercel
+
+The build writes Vercel's [Build Output](https://vercel.com/docs/build-output-api) itself (`scripts/vercel-build.ts`): the app as static files plus one Node function for `/api/*` (`server/vercel.ts`, bundled with its dependencies).
+
+1. Import the repository in Vercel. Keep the detected settings (Vite preset, build command `npm run build`).
+2. **Storage → Create / Connect Database → Neon (Postgres)** and connect it to the project. Neon sets `DATABASE_URL` (pooled) for you.
+3. **Settings → Environment Variables:** add `OPENAI_API_KEY` (and optionally `OPENAI_MODEL`, `OPENAI_REASONING_EFFORT`).
+4. Redeploy. The build log should end with "Vercel build output written to .vercel/output".
+
+Without a database the app still works; the account button is hidden. To check the output locally: `npm run build && node scripts/vercel-build.ts --force`, then look in `.vercel/output/`.
 
 ## Images
 
